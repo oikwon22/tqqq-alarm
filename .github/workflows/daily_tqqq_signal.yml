@@ -1,0 +1,81 @@
+name: Daily TQQQ Aggressive Signal & Realtime Web Update
+
+on:
+  schedule:
+    # Runs EVERY 30 MINUTES continuously on GitHub Cloud Servers!
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+jobs:
+  update-realtime-signal:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v3
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.10'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy pandas yfinance
+
+      - name: Calculate and Update README
+        run: |
+          python -c '
+import numpy as np, pandas as pd, yfinance as yf
+tqqq = yf.download("TQQQ", period="1y", interval="1d", progress=False)
+if isinstance(tqqq.columns, pd.MultiIndex): tqqq.columns = tqqq.columns.get_level_values(0)
+df = pd.DataFrame({"date": tqqq.dropna().index, "tqqq_close": tqqq.dropna()["Close"].values, "tqqq_volume": tqqq.dropna()["Volume"].values})
+df = df.dropna().reset_index(drop=True)
+close_tqqq = df["tqqq_close"].values
+volume_tqqq = df["tqqq_volume"].values
+N = len(close_tqqq)
+ret = np.zeros(N); ret[1:] = np.diff(close_tqqq) / (close_tqqq[:-1] + 1e-12)
+vol_ma = pd.Series(volume_tqqq).rolling(20, min_periods=1).mean().values
+norm_vol = np.clip(volume_tqqq / (vol_ma + 1e-8), 0.1, 5.0)
+edi_raw = ret * np.log1p(norm_vol)
+alpha = 2.0 / 6.0
+edi = np.full(N, np.nan); edi[0] = edi_raw[0]
+for i in range(1, N): edi[i] = alpha * edi_raw[i] + (1.0 - alpha) * edi[i-1]
+entropy = np.full(N, np.nan)
+for i in range(14, N):
+    sub = ret[i-13:i+1]
+    hist, _ = np.histogram(sub, bins=10, range=(-0.10, 0.10))
+    p = hist / (np.sum(hist) + 1e-12); p = p[p > 0]
+    entropy[i] = -np.sum(p * np.log2(p + 1e-12))
+entropy_ma = pd.Series(entropy).rolling(20, min_periods=1).mean().values
+entropy_std = pd.Series(entropy).rolling(20, min_periods=1).std().values + 1e-6
+entropy_z = (entropy - entropy_ma) / entropy_std
+last_date = df["date"].iloc[-1].strftime("%Y-%m-%d")
+prior_close_tqqq = df["tqqq_close"].iloc[-1]
+is_phase_bull = (edi[-1] > 0) and (entropy_z[-1] <= 1.2)
+tranche_base = 500.0
+est_shares = int(tranche_base / prior_close_tqqq)
+status_str = "🟢 상승 모멘텀 진입 모드 (TQQQ 3X 매수 국면)" if is_phase_bull else "🛡️ 조정/약세 방어 모드 (현금 관망 국면)"
+md = [
+    f"# 📊 오늘({last_date} 종가 기준) TQQQ 실시간 공격형 매매 지침\n",
+    f"* **오늘의 시장 상태**: {status_str}",
+    f"* **전일 TQQQ 종가**: `${prior_close_tqqq:.2f}`\n",
+    f"---\n",
+    f"### 📋 [오늘 개장 시가 예약 주문 3단계 가이드]\n",
+    f"1. **1단계 (비상 방어 손절)**: 해당 없음 (정상 상태 유지)",
+    f"2. **2단계 (익절 지정가)**: 신규 진입 단계 (목표가 +15% 지정가 대기)",
+    f"3. **3단계 (오늘 시가 매수 주문)** 🎯:",
+    f"   * **매수 대상**: TQQQ (3배수 나스닥 100 ETF)",
+    f"   * **매수 자금**: 1회분 약 ${tranche_base:.2f} (약 {est_shares}주)",
+    f"   * **매수 근거**: {("상승 모멘텀 국면 진입에 따른 TQQQ 3X 시가 매수" if is_phase_bull else "조정/약세 진입에 따른 현금 방어 관망")}\n"
+]
+with open("README.md", "w", encoding="utf-8") as f: f.write("\n".join(md))
+'
+
+      - name: Push Updated Signal to README
+        run: |
+          git config --global user.name "oikwon22-git"
+          git config --global user.email "khjjd.family@gmail.com"
+          git add README.md
+          git commit -m "Realtime Auto-Update TQQQ Aggressive Signal (Every 30 min)" || exit 0
+          git push
